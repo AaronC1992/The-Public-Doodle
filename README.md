@@ -23,9 +23,10 @@ Choose a world, draw your character using the built in drawing tools, and watch 
 - Pencil tool with adjustable brush size and color
 - Fill bucket to color enclosed shapes
 - Rainbow pencil mode
-- Up to 5 animation frames per character
+- Up to 5 animation frames per character — tap **Duplicate** under the canvas to copy the current frame into the next one, then nudge a few lines
+- Blank frames are kept on release, so an empty frame makes your character blink
 - Onion skin to trace your previous frame while animating
-- Playback preview before you release your character
+- Play the animation right on the canvas before you release your character
 
 ## Community
 
@@ -55,6 +56,12 @@ Build for production:
 
 ```bash
 npm run build
+```
+
+Run the unit tests (uses Node's built-in test runner, no extra packages):
+
+```bash
+npm test
 ```
 
 

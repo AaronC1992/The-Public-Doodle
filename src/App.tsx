@@ -1,5 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { supabase } from './supabaseClient'
+import {
+  DEFAULT_ANIMATION_FPS,
+  MAX_ANIMATION_FPS,
+  MAX_ANIMATION_FRAMES,
+  MIN_ANIMATION_FPS,
+  clampFps,
+  frameIndexAtTick,
+  insertFrameAfter,
+  normalizeAnimationFrames,
+  prepareReleaseFrames,
+  previewIntervalMs,
+  removeFrameAt,
+} from './animation'
+import { findUnsyncedDrawings, isDraftWorthSaving, parsePendingDraft } from './draftRecovery'
 
 type FactionId = 'pond'
 type PondId = FactionId
@@ -292,8 +306,6 @@ const NAME_BANK = [
 const STORAGE_KEY = 'duck-pond-v2-state'
 const PENDING_DRAFT_KEY = 'duck-pond-v2-pending-draft'
 const MAX_DUCKS = 220
-const MAX_ANIMATION_FRAMES = 5
-const DEFAULT_ANIMATION_FPS = 6
 const DRAW_MIN = 0
 const DRAW_MAX = 100
 
@@ -372,14 +384,11 @@ function weightedState(weights: Record<DuckState, number>): DuckState {
 function createDuck(input?: Partial<Duck>): Duck {
   const factionId = SINGLE_POND.id
   const normalizedArt = normalizeArt(input?.art)
-  const normalizedFrames = Array.isArray(input?.animationFrames)
-    ? input.animationFrames
-        .map((frame) => normalizeArt(frame))
-        .filter((frame) => frame.length > 0)
-    : []
+  const normalizedFrames = normalizeAnimationFrames(input?.animationFrames, normalizeArt)
   const animationFrames =
     normalizedFrames.length > 0 ? normalizedFrames : normalizedArt.length > 0 ? [normalizedArt] : []
-  const art = normalizedArt.length > 0 ? normalizedArt : animationFrames[0] ?? []
+  const art =
+    normalizedArt.length > 0 ? normalizedArt : animationFrames.find((frame) => frame.length > 0) ?? []
 
   return {
     id: input?.id ?? randomId(),
@@ -398,7 +407,7 @@ function createDuck(input?: Partial<Duck>): Duck {
     clickCount: input?.clickCount ?? 0,
     art,
     animationFrames,
-    animationFps: clamp(input?.animationFps ?? DEFAULT_ANIMATION_FPS, 1, 12),
+    animationFps: clampFps(input?.animationFps),
     pondId: SINGLE_POND.id,
     sound: input?.sound ?? 'default',
   }
@@ -416,28 +425,27 @@ function getStarterDraftFrames(worldId: WorldId) {
   return [getStarterArtForWorld(worldId)]
 }
 
-function isSameDraftFrames(left: Stroke[][], right: Stroke[][]) {
-  return JSON.stringify(left) === JSON.stringify(right)
-}
-
 function readPendingDraft(): PendingDraft | null {
+  let raw: string | null = null
   try {
-    const raw = localStorage.getItem(PENDING_DRAFT_KEY)
-    if (!raw) return null
-
-    const parsed = JSON.parse(raw) as Partial<PendingDraft>
-    if (!WORLD_IDS.includes(parsed.worldId as WorldId)) return null
-
-    return {
-      worldId: parsed.worldId as WorldId,
-      name: typeof parsed.name === 'string' ? parsed.name : '',
-      art: Array.isArray(parsed.art) ? parsed.art.map((frame) => normalizeArt(frame)) : [],
-      animationFps:
-        typeof parsed.animationFps === 'number' ? parsed.animationFps : DEFAULT_ANIMATION_FPS,
-      sound: (parsed.sound as SoundOption) ?? 'default',
-    }
+    raw = localStorage.getItem(PENDING_DRAFT_KEY)
   } catch {
     return null
+  }
+
+  const recovered = parsePendingDraft<Stroke>(raw, {
+    normalizeFrame: normalizeArt,
+    isWorldId: (value) => WORLD_IDS.includes(value as WorldId),
+    isSound: (value) => SOUND_LIST.some((sound) => sound.id === value),
+  })
+  if (!recovered) return null
+
+  return {
+    worldId: recovered.worldId as WorldId,
+    name: recovered.name,
+    art: recovered.frames,
+    animationFps: recovered.animationFps,
+    sound: recovered.sound as SoundOption,
   }
 }
 
@@ -651,9 +659,7 @@ function rowToDuck(row: DrawingRow): Duck {
     name: row.name,
     createdAt: new Date(row.created_at).getTime(),
     art: normalizeArt(row.art),
-    animationFrames: Array.isArray(row.animation_frames)
-      ? (row.animation_frames as unknown[]).map((frame) => normalizeArt(frame)).filter((f) => f.length > 0)
-      : [],
+    animationFrames: normalizeAnimationFrames(row.animation_frames, normalizeArt),
     animationFps: row.animation_fps,
     clickCount: row.likes_count,
     sound: (row.sound as SoundOption) ?? 'default',
@@ -672,7 +678,11 @@ function App() {
   const selectedDuckId = currentWorldState.selectedDuckId
   const [serverConnected, setServerConnected] = useState(false)
 
-  const [newName, setNewName] = useState('')
+  // Read the unsaved draft exactly once, during the first render, before any
+  // effect gets a chance to overwrite or clear it.
+  const [recoveredDraft] = useState(() => readPendingDraft())
+
+  const [newName, setNewName] = useState(() => recoveredDraft?.name ?? '')
   const [screen, setScreen] = useState<ScreenMode>('pond')
   const [galleryViewMode, setGalleryViewMode] = useState<PondViewMode>('newest')
   const [pondViewMode, setPondViewMode] = useState<PondViewMode>('popular')
@@ -680,16 +690,21 @@ function App() {
   const [duckSizePx, setDuckSizePx] = useState(56)
   const [randomSeed, setRandomSeed] = useState(() => Math.random())
   const [galleryRandomSeed, setGalleryRandomSeed] = useState(() => Math.random())
-  const [draftFrames, setDraftFrames] = useState<Stroke[][]>(() => [getStarterArtForWorld(selectedWorldId)])
+  const [draftFrames, setDraftFrames] = useState<Stroke[][]>(
+    () => recoveredDraft?.art ?? [getStarterArtForWorld(selectedWorldId)],
+  )
   const [activeFrameIndex, setActiveFrameIndex] = useState(0)
-  const [draftAnimationFps, setDraftAnimationFps] = useState(DEFAULT_ANIMATION_FPS)
+  const [draftAnimationFps, setDraftAnimationFps] = useState(
+    () => recoveredDraft?.animationFps ?? DEFAULT_ANIMATION_FPS,
+  )
   const [previewPlaying, setPreviewPlaying] = useState(false)
   const [previewClock, setPreviewClock] = useState(0)
   const [pondAnimationClock, setPondAnimationClock] = useState(0)
   const [redoArt, setRedoArt] = useState<Stroke[]>([])
   const [isDrawing, setIsDrawing] = useState(false)
   const [drawError, setDrawError] = useState('')
-  const [selectedSound, setSelectedSound] = useState<SoundOption>('default')
+  const [draftRecoveredNotice, setDraftRecoveredNotice] = useState(() => recoveredDraft !== null)
+  const [selectedSound, setSelectedSound] = useState<SoundOption>(() => recoveredDraft?.sound ?? 'default')
   const [tool, setTool] = useState<ToolMode>('pencil')
   const [brushColor, setBrushColor] = useState('#15323f')
   const [brushSize, setBrushSize] = useState(5)
@@ -699,7 +714,6 @@ function App() {
   const activePointerIdRef = useRef<number | null>(null)
   const rainbowHueRef = useRef<number>(Math.random() * 360)
   const rainbowLastPointRef = useRef<Point | null>(null)
-  const pendingDraftUploadRef = useRef(false)
 
   const updateWorldState = (worldId: WorldId, updater: (state: PersistedState) => PersistedState) => {
     setWorldStates((current) => ({
@@ -741,11 +755,11 @@ function App() {
 
   const draftArt = draftFrames[activeFrameIndex] ?? []
   const starterDraftFrames = useMemo(() => getStarterDraftFrames(selectedWorldId), [selectedWorldId])
-  const pendingDraftPointCount = draftFrames.reduce(
-    (sum, frame) => sum + frame.length,
-    0,
+  const hasPendingDraft = isDraftWorthSaving(
+    { frames: draftFrames, name: newName, animationFps: draftAnimationFps, sound: selectedSound },
+    starterDraftFrames,
+    { animationFps: DEFAULT_ANIMATION_FPS, sound: 'default' },
   )
-  const hasPendingDraft = pendingDraftPointCount > 0 && !isSameDraftFrames(draftFrames, starterDraftFrames)
 
   const setActiveFrameArt = (updater: (current: Stroke[]) => Stroke[]) => {
     setDraftFrames((current) =>
@@ -879,10 +893,10 @@ function App() {
 
     const timer = window.setInterval(() => {
       setPreviewClock((value) => value + 1)
-    }, 100)
+    }, previewIntervalMs(draftAnimationFps))
 
     return () => window.clearInterval(timer)
-  }, [previewPlaying])
+  }, [previewPlaying, draftAnimationFps])
 
   useEffect(() => {
     const snapshot: PersistedStore = {
@@ -910,76 +924,6 @@ function App() {
       sound: selectedSound,
     })
   }, [draftAnimationFps, draftFrames, hasPendingDraft, newName, selectedSound, selectedWorldId])
-
-  useEffect(() => {
-    if (pendingDraftUploadRef.current) return
-    pendingDraftUploadRef.current = true
-
-    const pendingDraft = readPendingDraft()
-    if (!pendingDraft || pendingDraft.art.length === 0) return
-
-    const pendingWorldId = pendingDraft.worldId
-    const pendingFrames = pendingDraft.art
-    const pendingArt = pendingFrames[0] ?? []
-    const pendingName = pendingDraft.name.trim()
-    const pendingSound = pendingDraft.sound
-    const pendingFps = pendingDraft.animationFps
-
-    const uploadPendingDraft = async () => {
-      const duck = createDuck({
-        name: pendingName.length > 0 ? pendingName : `${pickOne(NAME_BANK)} ${Math.floor(Math.random() * 90 + 10)}`,
-        art: cloneArt(pendingArt),
-        animationFrames: pendingFrames,
-        animationFps: pendingFps,
-        sound: pendingSound,
-      })
-
-      const fullPayload = {
-        id: duck.id,
-        world_id: pendingWorldId,
-        name: duck.name,
-        art: duck.art,
-        animation_frames: duck.animationFrames,
-        animation_fps: duck.animationFps,
-        likes_count: 0,
-        sound: duck.sound,
-      }
-
-      const { error } = await supabase.from('drawings').insert(fullPayload)
-
-      if (error) {
-        console.warn('Pending draft insert with sound failed, retrying without sound column:', error)
-        const { sound: _unused, ...fallbackPayload } = fullPayload
-        const { error: fallbackError } = await supabase.from('drawings').insert(fallbackPayload)
-        if (fallbackError) {
-          console.error('Supabase pending draft insert error (fallback):', fallbackError)
-          return
-        }
-      }
-
-      setServerConnected(true)
-      setWorldStates((current) => ({
-        ...current,
-        [pendingWorldId]: {
-          ...current[pendingWorldId],
-          ducks: mergeDuckList(current[pendingWorldId].ducks, [duck]),
-          timeline: [
-            {
-              id: randomId(),
-              duckId: duck.id,
-              summary: `${duck.name} was auto saved to the pond`,
-              createdAt: Date.now(),
-              pondId: duck.pondId,
-            },
-            ...current[pendingWorldId].timeline,
-          ].slice(0, 120),
-        },
-      }))
-      clearPendingDraft()
-    }
-
-    void uploadPendingDraft()
-  }, [])
 
   const activeWorld = PUBLIC_DOODLE_CONFIG
 
@@ -1054,22 +998,17 @@ function App() {
     const uploadMissingLocalDrawings = async (serverRows: DrawingRow[]) => {
       const serverIds = new Set(serverRows.map((row) => row.id))
       const localStore = readPersistedStore()
-      const missingDucks: { worldId: WorldId; duck: Duck }[] = []
-
-      for (const worldId of WORLD_IDS) {
-        const localDucks = localStore.worlds[worldId].ducks
-        for (const duck of localDucks) {
-          if (duck.art.length === 0) continue
-          if (!serverIds.has(duck.id)) {
-            missingDucks.push({ worldId, duck })
-          }
-        }
+      const localByWorld: Record<WorldId, Duck[]> = {
+        duck: localStore.worlds.duck.ducks,
+        stickman: localStore.worlds.stickman.ducks,
+        animal: localStore.worlds.animal.ducks,
+        random: localStore.worlds.random.ducks,
       }
 
-      // Avoid hammering inserts on each poll; recover a small batch per sync.
-      const batch = missingDucks.slice(0, 30)
+      // Only drawings the user already released (present in pond state) are retried.
+      const batch = findUnsyncedDrawings(localByWorld, serverIds)
 
-      for (const { worldId, duck } of batch) {
+      for (const { worldId, drawing: duck } of batch) {
         const fullPayload = {
           id: duck.id,
           world_id: worldId,
@@ -1244,12 +1183,14 @@ function App() {
   const previewFrameIndex = useMemo(() => {
     if (draftFrames.length === 0) return 0
     if (!previewPlaying) return activeFrameIndex
-
-    const seconds = previewClock / 10
-    return Math.floor(seconds * draftAnimationFps) % draftFrames.length
-  }, [draftFrames, activeFrameIndex, previewPlaying, previewClock, draftAnimationFps])
+    return frameIndexAtTick(previewClock, draftFrames.length)
+  }, [draftFrames, activeFrameIndex, previewPlaying, previewClock])
 
   const previewFrameArt = draftFrames[previewFrameIndex] ?? draftArt
+  // While previewing, the main canvas plays the animation instead of the editable frame.
+  const canvasArt = previewPlaying ? previewFrameArt : draftArt
+  const atFrameLimit = draftFrames.length >= MAX_ANIMATION_FRAMES
+  const hasMultipleFrames = draftFrames.length > 1
 
   const previousFrameArt = useMemo(() => {
     if (activeFrameIndex <= 0) return []
@@ -1403,6 +1344,13 @@ function App() {
 
   const startStroke = (event: React.PointerEvent<SVGSVGElement>) => {
     event.preventDefault()
+
+    // Tapping the canvas during preview just stops playback so the user can keep editing.
+    if (previewPlaying) {
+      setPreviewPlaying(false)
+      return
+    }
+
     event.currentTarget.setPointerCapture(event.pointerId)
     activePointerIdRef.current = event.pointerId
 
@@ -1532,29 +1480,56 @@ function App() {
     setPreviewPlaying(false)
   }
 
-  const addFrame = () => {
-    if (draftFrames.length >= MAX_ANIMATION_FRAMES) return
-    setDraftFrames((current) => [...current, []])
-    setActiveFrameIndex(draftFrames.length)
+  const applyFrameEdit = (edit: { frames: Stroke[][]; activeIndex: number } | null) => {
+    if (!edit) return
+    setDraftFrames(edit.frames)
+    setActiveFrameIndex(edit.activeIndex)
     setRedoArt([])
     setPreviewPlaying(false)
+    setDrawError('')
+  }
+
+  const addFrame = () => {
+    applyFrameEdit(insertFrameAfter(draftFrames, activeFrameIndex, []))
   }
 
   const duplicateFrame = () => {
-    if (draftFrames.length >= MAX_ANIMATION_FRAMES) return
-    setDraftFrames((current) => [...current, cloneArt(current[activeFrameIndex] ?? [])])
-    setActiveFrameIndex(draftFrames.length)
-    setRedoArt([])
-    setPreviewPlaying(false)
+    applyFrameEdit(insertFrameAfter(draftFrames, activeFrameIndex, cloneArt(draftArt)))
   }
 
   const removeActiveFrame = () => {
-    if (draftFrames.length <= 1) return
-    setDraftFrames((current) => current.filter((_, index) => index !== activeFrameIndex))
-    setActiveFrameIndex((current) => Math.max(0, Math.min(current - 1, draftFrames.length - 2)))
-    setRedoArt([])
-    setPreviewPlaying(false)
+    applyFrameEdit(removeFrameAt(draftFrames, activeFrameIndex))
   }
+
+  const togglePreview = () => {
+    if (previewPlaying) {
+      setPreviewPlaying(false)
+      return
+    }
+    if (!hasMultipleFrames) return
+    setPreviewClock(0)
+    setPreviewPlaying(true)
+  }
+
+  const animationHint = (() => {
+    const frameNumber = activeFrameIndex + 1
+    const total = draftFrames.length
+    if (previewPlaying) {
+      return `Previewing ${total} frames at ${draftAnimationFps} fps. Tap the canvas or Pause to keep editing.`
+    }
+    if (total === 1) {
+      return draftArt.length === 0
+        ? 'Draw something first. Then tap Duplicate to copy it into Frame 2 and make it move.'
+        : 'Want it to move? Tap Duplicate to copy this drawing into Frame 2, then nudge a few lines.'
+    }
+    const onion =
+      activeFrameIndex > 0 && onionSkinEnabled
+        ? ` Faded lines are Frame ${activeFrameIndex} (onion skin).`
+        : ''
+    const blank = draftArt.length === 0 ? ' This frame is blank — leave it empty for a blink, or draw on it.' : ''
+    const limit = atFrameLimit ? ` ${MAX_ANIMATION_FRAMES} frames is the max.` : ''
+    return `Editing Frame ${frameNumber} of ${total}.${onion}${blank} Press Play to preview.${limit}`
+  })()
 
   const addDuck = () => {
     if (ducks.length >= MAX_DUCKS) return
@@ -1564,16 +1539,14 @@ function App() {
     }
 
     const clean = newName.trim()
-    const savedFrames = draftFrames
-      .map((frame) => cloneArt(frame))
-      .filter((frame) => frame.length > 0)
+    const release = prepareReleaseFrames(draftFrames.map((frame) => cloneArt(frame)))
 
     const duck = createDuck({
       name: clean.length > 0 ? clean : `${pickOne(NAME_BANK)} ${Math.floor(Math.random() * 90 + 10)}`,
       x: Math.random() * 80 + 10,
       y: Math.random() * 80 + 10,
-      art: cloneArt(savedFrames[0] ?? []),
-      animationFrames: savedFrames,
+      art: cloneArt(release.art),
+      animationFrames: release.frames,
       animationFps: draftAnimationFps,
       sound: selectedSound,
     })
@@ -1629,6 +1602,7 @@ function App() {
     setPreviewClock(0)
     setRedoArt([])
     setDrawError('')
+    setDraftRecoveredNotice(false)
     setScreen('pond')
   }
 
@@ -1639,6 +1613,7 @@ function App() {
     setPreviewClock(0)
     setRedoArt([])
     setDrawError('')
+    setDraftRecoveredNotice(false)
   }
 
   const clearSketch = () => {
@@ -1897,7 +1872,7 @@ function App() {
           <section className="draw-main">
             {/* Canvas column */}
             <div className="draw-board-panel">
-              <div className="draw-canvas-wrap">
+              <div className={`draw-canvas-wrap ${previewPlaying ? 'previewing' : ''}`}>
                 <svg
                   ref={drawSurfaceRef}
                   className="draw-surface full"
@@ -1907,20 +1882,130 @@ function App() {
                   onPointerUp={stopStroke}
                   onPointerLeave={stopStroke}
                 >
-                  {onionSkinEnabled && previousFrameArt.length > 0 ? (
+                  {!previewPlaying && onionSkinEnabled && previousFrameArt.length > 0 ? (
                     <g className="onion-skin-layer">
                       {previousFrameArt.map((stroke, index) =>
                         renderStroke(stroke, `onion-${index}`, 1),
                       )}
                     </g>
                   ) : null}
-                  {draftArt.map((stroke, index) => renderStroke(stroke, `draft-${index}`, 1))}
+                  {canvasArt.map((stroke, index) => renderStroke(stroke, `draft-${index}`, 1))}
                 </svg>
+                {previewPlaying ? (
+                  <div className="anim-playing-badge" aria-hidden="true">
+                    ▶ Frame {previewFrameIndex + 1}/{draftFrames.length} · tap to stop
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Animation bar: frames + playback live right under the canvas */}
+              <div className="anim-bar" aria-label="Animation frames and preview">
+                <div className="anim-bar-row">
+                  <div className="frame-strip" role="group" aria-label="Animation frames">
+                    {draftFrames.map((frame, index) => (
+                      <button
+                        key={`frame-${index}`}
+                        type="button"
+                        className={`frame-thumb ${index === activeFrameIndex ? 'active' : ''} ${
+                          previewPlaying && index === previewFrameIndex ? 'playing' : ''
+                        }`}
+                        onClick={() => selectFrame(index)}
+                        aria-pressed={index === activeFrameIndex}
+                        aria-label={`Frame ${index + 1}${frame.length === 0 ? ' (blank)' : ''}`}
+                        title={`Frame ${index + 1}${frame.length === 0 ? ' (blank)' : ''}`}
+                      >
+                        <span>F{index + 1}</span>
+                        <svg viewBox="0 0 100 100" aria-hidden="true">
+                          {frame.map((stroke, strokeIndex) =>
+                            renderStroke(stroke, `thumb-${index}-${strokeIndex}`, 0.9),
+                          )}
+                        </svg>
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="anim-frame-actions">
+                    <button
+                      type="button"
+                      className="anim-btn primary"
+                      onClick={duplicateFrame}
+                      disabled={atFrameLimit}
+                      title="Copy this frame into a new frame right after it"
+                    >
+                      ⧉ Duplicate → Frame {Math.min(activeFrameIndex + 2, MAX_ANIMATION_FRAMES)}
+                    </button>
+                    <button
+                      type="button"
+                      className="anim-btn"
+                      onClick={addFrame}
+                      disabled={atFrameLimit}
+                      title="Add an empty frame after this one (great for a blink)"
+                    >
+                      + Blank
+                    </button>
+                    {hasMultipleFrames ? (
+                      <button
+                        type="button"
+                        className="anim-btn ghost"
+                        onClick={removeActiveFrame}
+                        title={`Delete Frame ${activeFrameIndex + 1}`}
+                      >
+                        ✕ Delete
+                      </button>
+                    ) : null}
+                  </div>
+
+                  <div className="anim-playback">
+                    <button
+                      type="button"
+                      className={`anim-btn play ${previewPlaying ? 'active' : ''}`}
+                      onClick={togglePreview}
+                      disabled={!hasMultipleFrames}
+                      aria-pressed={previewPlaying}
+                      title={hasMultipleFrames ? 'Play the animation on the canvas' : 'Add a second frame to preview'}
+                    >
+                      {previewPlaying ? '⏸ Pause' : '▶ Play'}
+                    </button>
+                    <label className="anim-speed">
+                      <span>Speed {draftAnimationFps} fps</span>
+                      <input
+                        type="range"
+                        min={MIN_ANIMATION_FPS}
+                        max={MAX_ANIMATION_FPS}
+                        step={1}
+                        value={draftAnimationFps}
+                        onChange={(event) => setDraftAnimationFps(Number(event.target.value))}
+                        aria-label="Animation speed in frames per second"
+                      />
+                    </label>
+                    <label className="draw-toggle anim-onion" title="Show the previous frame faded behind the one you're editing">
+                      <input
+                        type="checkbox"
+                        checked={onionSkinEnabled}
+                        onChange={(event) => setOnionSkinEnabled(event.target.checked)}
+                        disabled={!hasMultipleFrames}
+                      />
+                      👻 Onion skin
+                    </label>
+                  </div>
+                </div>
+                <p className="anim-hint" aria-live="polite">
+                  {animationHint}
+                </p>
               </div>
             </div>
 
             {/* Controls column */}
             <section className="draw-controls">
+
+              {draftRecoveredNotice ? (
+                <div className="draw-section draw-recovered" role="status">
+                  <span>💾 Restored your unsaved doodle. It hasn’t been released yet.</span>
+                  <button type="button" className="anim-btn" onClick={() => setDraftRecoveredNotice(false)}>
+                    OK
+                  </button>
+                </div>
+              ) : null}
 
               {/* Tools */}
               <div className="draw-section">
@@ -2013,15 +2098,6 @@ function App() {
                   />
                   🌈 Rainbow
                 </label>
-                <label className="draw-toggle">
-                  <input
-                    type="checkbox"
-                    checked={onionSkinEnabled}
-                    onChange={(event) => setOnionSkinEnabled(event.target.checked)}
-                    disabled={activeFrameIndex === 0}
-                  />
-                  👻 Onion Skin
-                </label>
               </div>
 
               {/* History actions */}
@@ -2041,67 +2117,6 @@ function App() {
                     🔄 Reset
                   </button>
                 </div>
-              </div>
-
-              {/* Frames */}
-              <div className="draw-section">
-                <div className="draw-frames-head">
-                  <p className="draw-section-label">🎞 Frames ({draftFrames.length}/{MAX_ANIMATION_FRAMES})</p>
-                  <div className="draw-frame-actions">
-                    <button type="button" onClick={addFrame} disabled={draftFrames.length >= MAX_ANIMATION_FRAMES}>+</button>
-                    <button type="button" onClick={duplicateFrame} disabled={draftFrames.length >= MAX_ANIMATION_FRAMES}>⧉</button>
-                    <button type="button" className="ghost" onClick={removeActiveFrame} disabled={draftFrames.length <= 1}>✕</button>
-                  </div>
-                </div>
-                <div className="frame-strip" role="tablist" aria-label="Animation frames">
-                  {draftFrames.map((frame, index) => (
-                    <button
-                      key={`frame-${index}`}
-                      type="button"
-                      className={`frame-thumb ${index === activeFrameIndex ? 'active' : ''}`}
-                      onClick={() => selectFrame(index)}
-                      role="tab"
-                      aria-selected={index === activeFrameIndex}
-                      title={`Frame ${index + 1}`}
-                    >
-                      <span>F{index + 1}</span>
-                      <svg viewBox="0 0 100 100" aria-hidden="true">
-                        {frame.map((stroke, strokeIndex) =>
-                          renderStroke(stroke, `thumb-${index}-${strokeIndex}`, 0.9),
-                        )}
-                      </svg>
-                    </button>
-                  ))}
-                </div>
-                <label style={{ marginTop: '0.35rem' }}>
-                  Speed: {draftAnimationFps} fps
-                  <input
-                    type="range"
-                    min={1}
-                    max={12}
-                    step={1}
-                    value={draftAnimationFps}
-                    onChange={(event) => setDraftAnimationFps(Number(event.target.value))}
-                  />
-                </label>
-              </div>
-
-              {/* Preview */}
-              <div className="draw-section draw-preview">
-                <div className="draw-preview-head">
-                  <p className="draw-section-label">▶ Preview</p>
-                  <button
-                    type="button"
-                    className={previewPlaying ? 'active' : ''}
-                    onClick={() => setPreviewPlaying((value) => !value)}
-                    disabled={draftFrames.length <= 1}
-                  >
-                    {previewPlaying ? '⏸ Pause' : '▶ Play'}
-                  </button>
-                </div>
-                <svg className="draw-preview-art" viewBox="0 0 100 100" aria-hidden="true">
-                  {previewFrameArt.map((stroke, index) => renderStroke(stroke, `preview-${index}`, 1))}
-                </svg>
               </div>
 
               {/* Submit */}
